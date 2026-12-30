@@ -1,0 +1,6 @@
+{
+  "name": "نداء المكتب",
+  "description": "نظام تنبيهات فوري بين المكاتب بدون قاعدة بيانات وبدون سيرفر محلي، مع إشعارات سطح المكتب ونافذة عائمة فوق التطبيقات.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
