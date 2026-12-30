@@ -41,10 +41,24 @@ import {
 import { FloatingWidgetPortal } from './components/FloatingWidgetPortal';
 import { IncomingAlertOverlay } from './components/IncomingAlertOverlay';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfficeRealtimeClient } from './utils/realtimeClient';
 
 const STORAGE_PROFILE_KEY = 'nida_office_profile_v1';
 const STORAGE_HISTORY_KEY = 'nida_office_history_v1';
+const STORAGE_CLIENT_ID_KEY = 'nida_office_client_id_v1';
 const DEFAULT_TITLE = 'نداء المكتب';
+
+function getOrCreateClientId(): string {
+  try {
+    const existing = sessionStorage.getItem(STORAGE_CLIENT_ID_KEY);
+    if (existing) return existing;
+    const next = makeClientAlertId();
+    sessionStorage.setItem(STORAGE_CLIENT_ID_KEY, next);
+    return next;
+  } catch {
+    return makeClientAlertId();
+  }
+}
 
 function loadInitialProfile(): ProfileSettings {
   const urlRoom = getOfficeRoomFromUrl();
@@ -130,8 +144,7 @@ export default function App() {
   const [linkCopied, setLinkCopied] = useState(false);
   const [soundMutedForAlert, setSoundMutedForAlert] = useState(false);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
+  const realtimeRef = useRef<OfficeRealtimeClient | null>(null);
   const profileRef = useRef(profile);
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
@@ -235,17 +248,7 @@ export default function App() {
       setSoundMutedForAlert(false);
       setActiveIncoming((curr) => (curr?.id === alert.id ? null : curr));
 
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'alert:ack',
-            alertId: alert.id,
-            senderId: alert.senderId,
-            status,
-          }),
-        );
-      }
+      realtimeRef.current?.sendAck(alert.id, alert.senderId, status);
       showToast(status === 'picked_up' ? 'تم تأكيد رفع السماعة' : 'تم تأكيد الاطلاع');
     },
     [showToast],
@@ -257,16 +260,8 @@ export default function App() {
       const data = event.data;
       if (data?.type !== 'notification:clicked') return;
       if (data.action === 'picked_up' || data.action === 'seen') {
-        const ws = wsRef.current;
-        if (ws && ws.readyState === WebSocket.OPEN && data.alertId && data.senderId) {
-          ws.send(
-            JSON.stringify({
-              type: 'alert:ack',
-              alertId: data.alertId,
-              senderId: data.senderId,
-              status: data.action,
-            }),
-          );
+        if (data.alertId && data.senderId) {
+          realtimeRef.current?.sendAck(data.alertId, data.senderId, data.action);
         }
         setActiveIncoming((curr) => (curr?.id === data.alertId ? null : curr));
         stopPhoneRing();
@@ -278,53 +273,26 @@ export default function App() {
 
   useEffect(() => {
     if (!profileSaved) return;
-    let disposed = false;
+    const myId = getOrCreateClientId();
+    setSelfId(myId);
+    const p = profileRef.current;
 
-    const connect = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-      wsRef.current = ws;
-
-      ws.addEventListener('open', () => {
-        if (disposed) {
-          ws.close();
-          return;
-        }
-        setConnected(true);
-        const p = profileRef.current;
-        ws.send(
-          JSON.stringify({
-            type: 'presence:join',
-            room: p.room,
-            name: p.name,
-            office: p.office,
-            extension: p.extension,
-          }),
-        );
-      });
-
-      ws.addEventListener('message', (event) => {
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-
-        if (msg.type === 'presence:init') {
-          setSelfId(String(msg.selfId || ''));
-          setPeers(Array.isArray(msg.peers) ? (msg.peers as Peer[]) : []);
-          return;
-        }
-
-        if (msg.type === 'presence:updated') {
-          setPeers(Array.isArray(msg.peers) ? (msg.peers as Peer[]) : []);
-          return;
-        }
-
-        if (msg.type === 'alert:received' && msg.alert && typeof msg.alert === 'object') {
-          const alert = msg.alert as OfficeAlert;
+    const client = new OfficeRealtimeClient(
+      {
+        selfId: myId,
+        room: p.room,
+        name: p.name,
+        office: p.office,
+        extension: p.extension,
+      },
+      {
+        onStatusChange: (isConnected) => {
+          setConnected(isConnected);
+        },
+        onPeersChange: (nextPeers) => {
+          setPeers(nextPeers);
+        },
+        onAlertReceived: (alert) => {
           if (seenAlertIdsRef.current.has(alert.id)) return;
           seenAlertIdsRef.current.add(alert.id);
 
@@ -333,10 +301,10 @@ export default function App() {
           setActiveIncoming(incoming);
           setSoundMutedForAlert(false);
 
-          const p = profileRef.current;
-          if (p.soundEnabled) {
+          const currentProfile = profileRef.current;
+          if (currentProfile.soundEnabled) {
             if (incoming.kind === 'phone') {
-              if (p.repeatRing) startRepeatingPhoneRing();
+              if (currentProfile.repeatRing) startRepeatingPhoneRing();
               else playPhoneRingOnce();
             } else {
               playNoteChime();
@@ -344,76 +312,52 @@ export default function App() {
           }
 
           showSystemAlertNotification(incoming, swRegRef.current);
-          return;
-        }
-
-        if (msg.type === 'alert:sent') {
-          const count = Number(msg.recipientCount || 0);
-          const id = String(msg.id || '');
-          setHistory((prev) =>
-            prev.map((item) => (item.id === id ? { ...item, recipientCount: count } : item)),
-          );
-          if (count === 0) {
-            showToast('لا يوجد موظف آخر متصل حالياً', 'warn');
-          } else {
-            showToast(`تم الإرسال إلى ${count} ${count === 1 ? 'موظف' : 'موظفين'}`);
-          }
-          return;
-        }
-
-        if (msg.type === 'alert:acked') {
-          const alertId = String(msg.alertId || '');
-          const byName = String(msg.byName || 'موظف');
-          const byId = String(msg.byId || '');
-          const byOffice: OfficeId = msg.byOffice === 'office2' ? 'office2' : 'office1';
-          const status: AckStatus = msg.status === 'picked_up' ? 'picked_up' : 'seen';
-          const at = Number(msg.at || Date.now());
-
+        },
+        onAlertAcked: (ack) => {
           setHistory((prev) =>
             prev.map((item) => {
-              if (item.id !== alertId) return item;
+              if (item.id !== ack.alertId) return item;
               const existing = item.acks || [];
-              if (existing.some((a) => a.byId === byId)) return item;
+              if (existing.some((a) => a.byId === ack.byId)) return item;
               return {
                 ...item,
-                acks: [...existing, { byId, byName, byOffice, status, at }],
+                acks: [
+                  ...existing,
+                  {
+                    byId: ack.byId,
+                    byName: ack.byName,
+                    byOffice: ack.byOffice,
+                    status: ack.status,
+                    at: ack.at,
+                  },
+                ],
               };
             }),
           );
           showToast(
-            status === 'picked_up' ? `${byName} رفع سماعة الهاتف` : `${byName} قرأ الملاحظة`,
+            ack.status === 'picked_up'
+              ? `${ack.byName} رفع سماعة الهاتف`
+              : `${ack.byName} قرأ الملاحظة`,
           );
-          return;
-        }
+        },
+      },
+    );
 
-        if (msg.type === 'error:msg') {
-          showToast(String(msg.message || 'تعذر الإرسال'), 'warn');
-        }
-      });
+    realtimeRef.current = client;
+    client.connect();
 
-      ws.addEventListener('close', () => {
-        setConnected(false);
-        if (!disposed) {
-          reconnectTimerRef.current = window.setTimeout(connect, 2200);
-        }
-      });
-
-      ws.addEventListener('error', () => {
-        ws.close();
-      });
+    const handleBeforeUnload = () => {
+      client.disconnect();
     };
-
-    connect();
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
-      disposed = true;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      client.disconnect();
+      if (realtimeRef.current === client) {
+        realtimeRef.current = null;
       }
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      setConnected(false);
     };
   }, [profileSaved, profile.room, showToast]);
 
@@ -445,15 +389,12 @@ export default function App() {
     url.searchParams.set('room', cleanedRoom);
     window.history.replaceState({}, '', url.toString());
 
-    if (!roomChanged && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'presence:update',
-          name: nextProfile.name,
-          office: nextProfile.office,
-          extension: nextProfile.extension,
-        }),
-      );
+    if (!roomChanged && realtimeRef.current) {
+      realtimeRef.current.updateIdentity({
+        name: nextProfile.name,
+        office: nextProfile.office,
+        extension: nextProfile.extension,
+      });
     }
   };
 
@@ -461,13 +402,9 @@ export default function App() {
     stopPhoneRing();
     setActiveIncoming(null);
     setSoundMutedForAlert(false);
-    if (reconnectTimerRef.current !== null) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+    if (realtimeRef.current) {
+      realtimeRef.current.disconnect();
+      realtimeRef.current = null;
     }
     try {
       localStorage.removeItem(STORAGE_PROFILE_KEY);
@@ -550,8 +487,8 @@ export default function App() {
       override?: { targetType: AlertTargetType; targetId?: string; targetOffice?: OfficeId; note?: string },
     ) => {
       unlockAudio();
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
+      const client = realtimeRef.current;
+      if (!client || !connected) {
         showToast('لا يوجد اتصال الآن', 'warn');
         return;
       }
@@ -579,6 +516,16 @@ export default function App() {
         targetLabel = OFFICE_LABELS[finalTargetOffice];
       }
 
+      const recipientCount = client.sendAlert({
+        id,
+        kind,
+        note: finalNote,
+        targetType: finalTargetType,
+        targetId: finalTargetId,
+        targetOffice: finalTargetOffice,
+        targetLabel,
+      });
+
       const outgoing: OfficeAlert = {
         id,
         room: profile.room,
@@ -594,28 +541,23 @@ export default function App() {
         targetLabel,
         createdAt: Date.now(),
         direction: 'outgoing',
+        recipientCount,
         acks: [],
       };
 
       setHistory((prev) => [outgoing, ...prev].slice(0, 15));
 
-      ws.send(
-        JSON.stringify({
-          type: 'alert:send',
-          id,
-          kind,
-          note: finalNote,
-          targetType: finalTargetType,
-          targetId: finalTargetId,
-          targetOffice: finalTargetOffice,
-        }),
-      );
+      if (recipientCount === 0) {
+        showToast('لا يوجد موظف آخر متصل حالياً', 'warn');
+      } else {
+        showToast(`تم الإرسال إلى ${recipientCount} ${recipientCount === 1 ? 'موظف' : 'موظفين'}`);
+      }
 
       if (!override?.note && kind === 'note') {
         setNoteText('');
       }
     },
-    [noteText, peers, profile, selectedOffice, selectedUserId, selfId, showToast, targetType],
+    [connected, noteText, peers, profile, selectedOffice, selectedUserId, selfId, showToast, targetType],
   );
 
   const handleCopyRoomLink = async () => {
